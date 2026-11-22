@@ -412,6 +412,15 @@ fn sync_bridge(app: &AppHandle, wanted: bool) {
 /// different call, so all three are made.
 pub fn reveal_window<R: Runtime>(app: &AppHandle<R>) {
     let Some(window) = main_window(app) else { return };
+    // macOS keeps a shown window on the desktop (Space) it was opened on, and
+    // showing it again does not move it. Taking it off screen first makes the
+    // show below put it on the desktop the user is looking at.
+    // ponytail: may blink for a frame when it is already here; the blink-free
+    // route is NSWindowCollectionBehaviorMoveToActiveSpace, which needs objc2.
+    #[cfg(target_os = "macos")]
+    if !window.is_minimized().unwrap_or(false) {
+        let _ = window.hide();
+    }
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
@@ -737,10 +746,14 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building LLM Speedometer")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                shutdown(app);
-            }
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => shutdown(app),
+            // macOS sends this when the Dock icon is clicked, or the app is opened
+            // again, while it is already running. A window hidden to the menu bar
+            // comes back the same way it does from the tray icon.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => reveal_window(app),
+            _ => {}
         });
 }
 
