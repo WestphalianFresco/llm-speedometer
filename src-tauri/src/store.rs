@@ -91,6 +91,9 @@ pub struct UsageStore {
     pub token_calibration: HashMap<String, f64>,
     pub official_spend: Option<Value>,
     pub last_official_attempt: Option<Value>,
+    /// The endpoint's last answer carried no 5-hour window: the account is not
+    /// being counted against one, so there is nothing to project.
+    pub five_hour_absent: bool,
 }
 
 impl UsageStore {
@@ -104,6 +107,7 @@ impl UsageStore {
             token_calibration: HashMap::new(),
             official_spend: None,
             last_official_attempt: None,
+            five_hour_absent: false,
         };
         store.load();
         store
@@ -129,6 +133,7 @@ impl UsageStore {
             }
         }
         self.official_spend = saved.get("officialSpend").filter(|v| v.is_object()).cloned();
+        self.five_hour_absent = saved.get("fiveHourAbsent").and_then(|v| v.as_bool()).unwrap_or(false);
     }
 
     pub fn save(&self) {
@@ -140,6 +145,7 @@ impl UsageStore {
             "calibration": nums(&self.calibration),
             "tokenCalibration": nums(&self.token_calibration),
             "officialSpend": self.official_spend,
+            "fiveHourAbsent": self.five_hour_absent,
             "savedAt": crate::now_ms(),
         })).unwrap_or_default();
         if let Some(dir) = path.parent() {
@@ -186,6 +192,11 @@ impl UsageStore {
                 self.learn(key, r, fetch.at, events, now);
             }
         }
+        // answered without one: the old anchor describes a window that is gone
+        self.five_hour_absent = fetch.parsed.five_hour.is_none();
+        if self.five_hour_absent {
+            self.anchors.remove("fiveHour");
+        }
         match &fetch.parsed.weekly_scoped {
             Some(r) => self.learn("weeklyScoped", r, fetch.at, &scoped_events(events, r.scope.as_deref()), now),
             // answered without one: this plan has no per-model cap any more
@@ -228,6 +239,10 @@ impl UsageStore {
                 scope: None,
             };
             self.learn(key, &reading, at, events, now);
+            if key == "fiveHour" {
+                // a reply's headers named the window, so it is back
+                self.five_hour_absent = false;
+            }
             taken = true;
         }
         if taken {
@@ -238,6 +253,11 @@ impl UsageStore {
     }
 
     pub fn resolve_window(&self, key: &str, events: &[Event], now: i64) -> Resolved {
+        if key == "fiveHour" && self.five_hour_absent {
+            // "unsupported" is what the page draws as N/A; an estimate here
+            // would be a percentage of a limit nobody is applying
+            return Resolved { percent: None, source: "unsupported", confidence: "unknown", anchor_at: None, resets_at: None };
+        }
         let span = span_of(key);
         let anchor = self.anchors.get(key);
         let rate = self.calibration.get(key).copied();
@@ -431,6 +451,27 @@ mod tests {
         // an anchor older than 90 minutes is stale even if its window is live
         s.ingest_official(&ok(NOW - 2 * HOUR, Some((30.0, NOW + HOUR)), None), &events, NOW);
         assert_eq!(s.resolve_window("fiveHour", &events, NOW).source, "local");
+    }
+
+    #[test]
+    fn an_answer_without_a_five_hour_window_reads_unsupported_until_one_returns() {
+        let path = tmp("absent");
+        let mut s = UsageStore::new(Some(path.clone()), None);
+        let events = vec![ev(NOW - HOUR, 100.0, 1000)];
+        // an old reading and a learned rate: enough to project 70% on its own
+        s.ingest_official(&ok(NOW - 20 * HOUR, Some((78.0, NOW - 15 * HOUR)), Some((4.0, NOW + 24 * HOUR))), &events, NOW);
+        s.calibration.insert("fiveHour".into(), 0.7);
+        assert_eq!(s.resolve_window("fiveHour", &events, NOW).source, "local");
+        // the endpoint answers with the week only
+        s.ingest_official(&ok(NOW, None, Some((4.0, NOW + 24 * HOUR))), &events, NOW);
+        let r = s.resolve_window("fiveHour", &events, NOW);
+        assert_eq!((r.percent, r.source, r.resets_at), (None, "unsupported", None));
+        assert_eq!(s.resolve_window("sevenDay", &events, NOW).percent, Some(4.0));
+        // remembered across a restart, so the first paint is not the old guess
+        assert!(UsageStore::new(Some(path), None).five_hour_absent);
+        // a later answer that has the window puts the tank back
+        s.ingest_official(&ok(NOW, Some((12.0, NOW + HOUR)), None), &events, NOW);
+        assert_eq!(s.resolve_window("fiveHour", &events, NOW).percent, Some(12.0));
     }
 
     #[test]
