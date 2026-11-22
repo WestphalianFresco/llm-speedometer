@@ -36,13 +36,17 @@
     setGear: (providerId, gear) => call('set_gear', { providerId: String(providerId), gear })
   }
 
-  // `-webkit-app-region: drag` is Electron's; a webview ignores it. The card
-  // drags the window, and the controls inside it that opt out in the CSS opt
-  // out here by the same class names.
-  const NO_DRAG = '.fob, .lock-open, .acct, .chip-model, button, input, select, a, textarea'
+  // `-webkit-app-region: drag` is Electron's; a webview ignores it. These two
+  // lists repeat every selector style.css gives an app-region to, and must be
+  // kept in step with it. The nearest marked ancestor decides, as the CSS
+  // property does: the gearbox and the settings body are not handles, while
+  // the settings header inside the settings panel is one again.
+  const NO_DRAG = '.fob, .lock-open, .acct, .chip-model, .menu-backdrop, .menu, .mascot, .controls, .ctl, .gearbox, .picker, .picker-dot, .settings, .odo, .footer .reset, .mini-controls, button, input, select, a, textarea'
+  const DRAG = '.card, .set-head'
   document.addEventListener('mousedown', event => {
-    if (event.button !== 0 || !event.target.closest('.card')) return
-    if (event.target.closest(NO_DRAG)) return
+    if (event.button !== 0) return
+    const region = event.target.closest(NO_DRAG + ', ' + DRAG)
+    if (!region || region.matches(NO_DRAG)) return
     getCurrentWindow().startDragging().catch(() => {})
   })
 })()
