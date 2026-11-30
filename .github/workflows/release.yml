@@ -63,17 +63,20 @@ jobs:
             exit 1
           fi
 
-      - name: Test
-        run: cargo test --manifest-path src-tauri/Cargo.toml
-
-      # the packed Stream Deck plugin ships inside the app as a resource
+      # The packed Stream Deck plugin ships inside the app as a resource, and
+      # the app's build script stops when it is missing: packed before the
+      # tests, which build the app.
       - name: Pack the Stream Deck plugin
         run: npm run streamdeck:pack
+
+      - name: Test
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       # Builds, signs each bundle with the updater key, uploads to a draft
       # release under the tag (opening it if this job is first), and merges
       # this platform's entry into the release's latest.json.
-      - uses: tauri-apps/tauri-action@v0
+      # Pinned like the actions above: this step holds the signing key.
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

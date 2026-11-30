@@ -1,0 +1,51 @@
+name: CI
+
+# The tests on both platforms the app ships for, on every pull request and
+# every push to main. Read-only: nothing here signs, uploads or releases, and
+# a fork's pull request gets no secrets (there is no pull_request_target).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            streamdeck/package-lock.json
+
+      - name: Install
+        run: |
+          npm ci
+          npm ci --prefix streamdeck
+
+      - name: Test the Stream Deck plugin
+        run: npm --prefix streamdeck test
+
+      # the app's build script stops when the packed plugin is missing
+      - name: Pack the Stream Deck plugin
+        run: npm run streamdeck:pack
+
+      - name: Test the app
+        run: cargo test --manifest-path src-tauri/Cargo.toml
