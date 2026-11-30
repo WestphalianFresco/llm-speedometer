@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import type { On, SessionEndInput, SessionMeasureInput, TurnCompleteInput } from 'claude-code'
+import type { On, PromptSubmitInput, SessionEndInput, SessionMeasureInput, TurnCompleteInput } from 'claude-code'
 
 const NOW = Date.parse('2026-11-05T12:00:00Z')
 const HOUR = 3600 * 1000
@@ -13,19 +13,20 @@ const BOTH = '5H 60% left · WK 91% left · 5H resets in 1h 0m'
 type Engine = Parameters<Extract<Parameters<typeof test>[1], (...a: never[]) => unknown>>[0]
 
 // Nothing sits beneath the plugin: these hooks stand for the engine.
-type Options = { limits?: unknown[]; isPlaced?: boolean; hasClock?: boolean; hasHome?: boolean; writeFails?: boolean }
+type Options = { limits?: unknown[]; isPlaced?: boolean; hasClock?: boolean; hasHome?: boolean; writeFails?: boolean; closeFails?: boolean }
 type Write = { path: string; text: string }
 
 // The file as another session running 0.1.1 leaves it: its week, when it measured it.
 const other = (percentUsed: number, at: number) =>
   JSON.stringify({ v: 1, at, source: 'claude-code', sevenDay: { percentLeft: 100 - percentUsed, resetsAt: null, at } })
 
-function engine ($: Engine, on: On, { limits = LIMITS, isPlaced = true, hasClock = true, hasHome = true, writeFails = false }: Options = {}) {
+function engine ($: Engine, on: On, { limits = LIMITS, isPlaced = true, hasClock = true, hasHome = true, writeFails = false, closeFails = false }: Options = {}) {
   // Without a clock, the bottom of the chain throws on every $.clock call.
   const clock = hasClock ? mock.clock(on, { now: NOW }) : undefined
   const statuses: (string | undefined)[] = []
   const tails: (string | undefined)[] = []
   const writes: Write[] = []
+  const closes: string[] = []
   // One file, as on a real disk: what was last written is what is read, by
   // this session or (set from a test) by another.
   const disk: { text?: string } = {}
@@ -46,6 +47,12 @@ function engine ($: Engine, on: On, { limits = LIMITS, isPlaced = true, hasClock
   }))
   on('ui.status', (_, e) => { statuses.push(e.text); return { value: undefined } })
   on('ui.open', () => ({ value: isPlaced ? { isPlaced: true } : { isPlaced: false, reason: 'no room' } }))
+  on('ui.close', (_, e) => {
+    if (closeFails) throw new Error('refused')
+    closes.push(e.id)
+    return { value: undefined }
+  })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
@@ -66,7 +73,7 @@ function engine ($: Engine, on: On, { limits = LIMITS, isPlaced = true, hasClock
     await ui.unmount()
     return tails.at(-1)
   }
-  return { clock, disk, statuses, tail, writes, file: () => JSON.parse(writes.at(-1)?.text ?? 'null') }
+  return { clock, closes, disk, statuses, tail, writes, file: () => JSON.parse(writes.at(-1)?.text ?? 'null') }
 }
 
 const start = ($: Engine) => $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -82,6 +89,10 @@ const CLEAR = { reason: 'clear', sessionId: 's', resume: { id: '' } } as Session
 
 // The kit stamps origin and presentation, as a session does for a typed command.
 const RUN = { command: 'speedometer', args: '' } as never
+
+// A prompt as the engine raises it: Enter at the prompt unless `origin` says otherwise.
+const said = (text: string, extra: object = {}) =>
+  ({ text, wait: false, origin: { kind: 'composer' }, ...extra }) as unknown as PromptSubmitInput
 
 const PANE = {
   plugin: 'llm-speedometer',
@@ -217,6 +228,31 @@ test('/speedometer still answers when no surface can place the pane', async ($, 
   await start($)
   const ran = await $.command.run(RUN)
   expect(ran.text).toContain('5H 60% left')
+})
+
+test('the pane goes away with the next thing the person sends, and only then', async ($, on) => {
+  const { closes } = engine($, on)
+  await start($)
+  await $.command.run(RUN)
+  // /speedometer itself is a submission too: it must not close what it opens
+  expect((await $.prompt.submit(said('/speedometer', { command: { name: 'speedometer', args: '' } }))).text).toBe('/speedometer')
+  // nor does a prompt the person never sent: a task's notice, another plugin's
+  await $.prompt.submit(said('a background task finished', { origin: { kind: 'task-notification' } }))
+  await $.prompt.submit(said('from a plugin', { origin: { kind: 'plugin' } }))
+  expect(closes).toEqual([])
+  // the prompt goes through untouched, and the pane is closed on its way
+  expect((await $.prompt.submit(said('next question'))).text).toBe('next question')
+  expect(closes).toEqual(['llm-speedometer'])
+  // any other command counts as moving on, and so does a message from their phone
+  await $.prompt.submit(said('/help', { command: { name: 'help', args: '' } }))
+  await $.prompt.submit(said('from the phone', { origin: { kind: 'bridge' } }))
+  expect(closes).toEqual(['llm-speedometer', 'llm-speedometer', 'llm-speedometer'])
+})
+
+test('guardrail: a close the engine refuses never holds a prompt back', async ($, on) => {
+  engine($, on, { closeFails: true })
+  await start($)
+  expect((await $.prompt.submit(said('still sent'))).text).toBe('still sent')
 })
 
 test('the reading is written where the Stream Deck looks, on start, each turn, each measurement', async ($, on) => {
