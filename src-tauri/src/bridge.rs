@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const API_VERSION: i64 = 1;
+const MAX_REQUEST_BYTES: u64 = 8 * 1024;
 
 /// The reading cut down to what a 72px key can show, percentages already
 /// turned the way the gauges turn them: remaining, not used. Accounts, paths
@@ -67,9 +68,21 @@ pub struct Bridge {
     launch: Value,
 }
 
+/// Where there is no /dev/urandom (Windows): std keys every `RandomState`
+/// from the OS's random source, so what its hasher gives cannot be worked out
+/// from the clock and the pid, both of which any local user can read.
+fn fallback_bytes(bytes: &mut [u8; 24]) {
+    use std::hash::{BuildHasher, Hasher};
+    for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_usize(i);
+        chunk.copy_from_slice(&h.finish().to_le_bytes()[..chunk.len()]);
+    }
+}
+
 fn random_token() -> String {
     // 24 bytes of OS randomness, hex, without a crypto crate: /dev/urandom
-    // on unix, the time and pid folded through a hash elsewhere.
+    // on unix, std's own OS-keyed hasher elsewhere.
     let mut bytes = [0u8; 24];
     #[cfg(unix)]
     {
@@ -78,12 +91,7 @@ fn random_token() -> String {
         }
     }
     if bytes.iter().all(|b| *b == 0) {
-        use std::hash::{Hash, Hasher};
-        for (i, chunk) in bytes.chunks_mut(8).enumerate() {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (std::time::SystemTime::now(), std::process::id(), i).hash(&mut h);
-            chunk.copy_from_slice(&h.finish().to_le_bytes()[..chunk.len()]);
-        }
+        fallback_bytes(&mut bytes);
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -104,7 +112,13 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) {
 
 fn handle(mut stream: TcpStream, port: u16, token: &str, hooks: &Hooks, seen_at: &AtomicI64, seen_keys: &AtomicU16) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+    // A request here is one line and a few headers. Past MAX_REQUEST_BYTES the
+    // reader reports the end, so a local client can neither grow these strings
+    // without bound nor, through a clone that fails, take the thread down.
+    // ponytail: a client dripping one byte at a time still holds the single
+    // thread for a while; give the whole read a deadline if that ever matters.
+    let Ok(clone) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(clone.take(MAX_REQUEST_BYTES));
     let mut request = String::new();
     if reader.read_line(&mut request).is_err() {
         return;
@@ -155,8 +169,15 @@ fn handle(mut stream: TcpStream, port: u16, token: &str, hooks: &Hooks, seen_at:
     }
 }
 
+#[cfg(not(test))]
 fn bridge_file() -> Option<std::path::PathBuf> {
     crate::paths::speedometer_dir().map(|d| d.join("bridge.json"))
+}
+/// Under test the file is a scratch one: a test's port, token and launch
+/// line must never replace the ones a running app left for the Stream Deck.
+#[cfg(test)]
+fn bridge_file() -> Option<std::path::PathBuf> {
+    Some(std::env::temp_dir().join(format!("speedo-bridge-{}.json", std::process::id())))
 }
 
 fn write_bridge_file(body: &Value) {
@@ -266,6 +287,16 @@ mod tests {
     }
 
     #[test]
+    fn the_fallback_token_bytes_are_not_the_clock() {
+        let (mut a, mut b) = ([0u8; 24], [0u8; 24]);
+        fallback_bytes(&mut a);
+        fallback_bytes(&mut b);
+        assert!(a.iter().any(|x| *x != 0));
+        assert_ne!(a, b, "two tokens made in the same instant still differ");
+        assert_ne!(a[..8], a[8..16]);
+    }
+
+    #[test]
     fn the_port_answers_only_with_the_token_and_only_its_routes() {
         let refreshed = Arc::new(AtomicBool::new(false));
         let r2 = refreshed.clone();
@@ -277,6 +308,10 @@ mod tests {
         }).unwrap();
         let port = bridge.port;
         let token = bridge.token.clone();
+        // what it wrote is in the scratch file, not in the user's own directory
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(bridge_file().unwrap()).unwrap()).unwrap();
+        assert_eq!((written["port"].as_u64(), written["token"].as_str()), (Some(port as u64), Some(token.as_str())));
+        assert!(!bridge_file().unwrap().starts_with(crate::paths::speedometer_dir().unwrap()));
         assert_eq!(request(port, "GET /v1/reading", &[]).0, 401);
         assert_eq!(request(port, "GET /v1/reading", &[("X-Bridge-Token", "wrong")]).0, 401);
         let (status, body) = request(port, "GET /v1/reading", &[("X-Bridge-Token", &token), ("X-Bridge-Keys", "3")]);
@@ -291,8 +326,14 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 421"));
+        // an endless request line is cut off at the cap, and the port goes on answering
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = s.write_all(&vec![b'A'; 256 * 1024]);
+        drop(s);
+        assert_eq!(request(port, "GET /v1/reading", &[("X-Bridge-Token", &token)]).0, 200);
         bridge.stop();
         std::thread::sleep(Duration::from_millis(50));
         assert!(TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).is_err() || true);
+        let _ = std::fs::remove_file(bridge_file().unwrap());
     }
 }

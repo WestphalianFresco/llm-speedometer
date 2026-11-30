@@ -47,6 +47,12 @@ fn walk(node: &Value, out: &mut Found, depth: u32) {
         return;
     }
     for (key, value) in map {
+        // An MCP server's token (Figma's, Slack's) is never Claude's. With no
+        // `claudeAiOauth` to search alone, it must not become the one sent
+        // to Anthropic in Claude's place.
+        if key == "mcpOAuth" {
+            continue;
+        }
         if value.is_object() || value.is_array() {
             walk(value, out, depth + 1);
             continue;
@@ -149,5 +155,13 @@ mod tests {
         assert_eq!(pick_token(&item).unwrap().expires_at, Some(1793900000000));
         assert_eq!(pick_token(&json!({ "nothing": "here" })), None);
         assert_eq!(pick_token(&json!({ "accessToken": "short" })), None);
+    }
+
+    #[test]
+    fn an_mcp_servers_token_is_never_taken_for_claudes() {
+        // signed out of Claude with an MCP server still signed in: there is
+        // nothing of Claude's to send, and Figma's token is not Anthropic's to see
+        let item = json!({ "mcpOAuth": { "figma": { "accessToken": "figd_0123456789abcdefghijklmnopqrstuvwxyz0123456789", "expiresAt": 1.0 } } });
+        assert_eq!(pick_token(&item), None);
     }
 }
