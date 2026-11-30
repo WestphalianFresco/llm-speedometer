@@ -134,7 +134,8 @@ pub fn write_model(value: &str) -> Value {
     }
     let backup = target.with_file_name(format!("{}.speedometer.bak", target.file_name().and_then(|n| n.to_str()).unwrap_or("settings.json")));
     if !backup.exists() {
-        let _ = std::fs::write(&backup, &raw); // a missing backup must not block the change
+        // as private as the original; a missing backup must not block the change
+        let _ = write_private(&backup, &raw);
     }
     settings["model"] = json!(value);
     let tmp = target.with_file_name(format!("{}.tmp-{}", target.file_name().and_then(|n| n.to_str()).unwrap_or("settings.json"), std::process::id()));
@@ -263,6 +264,13 @@ mod tests {
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!((after["model"].as_str(), after["hooks"]["keep"].as_bool()), (Some("opus"), Some(true)));
         assert!(std::fs::read_to_string(dir.join("settings.json.speedometer.bak")).unwrap().contains("haiku"));
+        // the backup is a copy of a file that can hold API keys: as private as the original
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("settings.json.speedometer.bak")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(write_model("opus")["ok"], true, "already set is fine");
         std::fs::write(&target, "{ not json").unwrap();
         assert_eq!(write_model("sonnet")["reason"], "malformed_settings");

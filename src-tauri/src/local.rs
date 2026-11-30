@@ -379,7 +379,8 @@ mod tests {
         fs::write(&b, line("b1", "2026-11-06T03:30:00.000Z", 200, 0, 0, 20)).unwrap();
         // b is newer by mtime
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-        fs::File::open(&b).unwrap().set_modified(later).unwrap();
+        // opened for writing: Windows refuses to restamp a file opened read-only
+        fs::OpenOptions::new().write(true).open(&b).unwrap().set_modified(later).unwrap();
 
         let mut s = Scanner::default();
         let first = s.scan(&dir, NOW);
