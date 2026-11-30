@@ -1,7 +1,7 @@
 {
   "name": "llm-speedometer",
-  "version": "0.1.1",
-  "description": "Quota left, output rate and this session's tokens, in the status line and a pane",
+  "version": "0.1.2",
+  "description": "Quota left, output rate and this session's tokens, on the prompt's hint line and in a pane",
   "types": "./types/index.d.ts",
   "author": {
     "name": "WestphalianFresco"

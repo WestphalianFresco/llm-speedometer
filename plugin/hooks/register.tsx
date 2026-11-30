@@ -114,12 +114,28 @@ export const register: Register = on => {
     }
   })
 
+  // The pane is a glance: the next thing the person sends puts it away, so
+  // nobody has to find the keys that close one (it opens without the
+  // keyboard, and ctrl+x x only reaches a pane that holds it). /speedometer
+  // again keeps it, and so does a prompt the person did not send themselves:
+  // a task's notice, another session's message, a plugin's.
+  on('prompt.submit', async ($, e, next) => {
+    const isTheirs = e.origin?.kind === 'composer' || e.origin?.kind === 'bridge'
+    if (isTheirs && e.command?.name !== 'speedometer') await $.ui.close({ id: PANE }).catch(() => {})
+    return next(e)
+  })
+
   // Dim, after the engine's own hint line, which keeps its pills live. Another
   // plugin's tail is kept ahead of ours.
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
-    await read($, tick)
-    const now = await $.clock.now()
-    const ours = hintText(tanks(await read($, limits), now), rate(await read($, turns), now))
+    // Caught here, not left to the engine's skip: whatever fails in the gauge,
+    // the engine's own line is still drawn, with whatever tail it came with.
+    let ours: string | undefined
+    try {
+      await read($, tick)
+      const now = await $.clock.now()
+      ours = hintText(tanks(await read($, limits), now), rate(await read($, turns), now))
+    } catch { /* no clock, no reading: say nothing */ }
     if (!ours) return next(e)
     return next({ ...e, props: { ...e.props, tail: e.props.tail ? `${e.props.tail} · ${ours}` : ours } })
   })
