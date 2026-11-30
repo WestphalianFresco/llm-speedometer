@@ -15,7 +15,8 @@ Claude Code already receives with every reply.
 - **`/speedometer`** — opens a pane with a bar per window, the reset countdown,
   the output rate over the last ten minutes and TRIP, the tokens this session
   has used (input + cache writes + output; cache reads are left out, as in the
-  app). `/clear` starts the trip over.
+  app). `/clear` starts the trip over. The pane closes when you send your next
+  message; `/speedometer` opens it again.
 
 ## Install
 
