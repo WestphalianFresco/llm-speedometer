@@ -10,21 +10,15 @@ pub fn open_external(candidate: &str) -> Value {
     let url = candidate.trim();
     let scheme: String = url.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '-' || *c == '.').collect();
     let has_scheme = !scheme.is_empty() && url[scheme.len()..].starts_with(':');
-    let well_formed = url.len() < 2048 && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+    // no double quote either: on Windows it would close the pair `opener` puts around the target
+    let well_formed = url.len() < 2048 && !url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"');
     if !has_scheme || !well_formed {
         return json!({ "ok": false, "reason": "bad_url" });
     }
     if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) || !url[scheme.len()..].starts_with("://") {
         return json!({ "ok": false, "reason": "blocked_scheme" });
     }
-    let status = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).status()
-    } else if cfg!(windows) {
-        std::process::Command::new("cmd").args(["/C", "start", "", url]).status()
-    } else {
-        std::process::Command::new("xdg-open").arg(url).status()
-    };
-    match status {
+    match opener(std::ffi::OsStr::new(url)).status() {
         Ok(s) if s.success() => json!({ "ok": true, "url": url }),
         _ => json!({ "ok": false, "reason": "open_failed", "url": url }),
     }
@@ -33,14 +27,31 @@ pub fn open_external(candidate: &str) -> Value {
 /// Hand a file to whatever the OS opens it with: a .streamDeckPlugin goes to
 /// Stream Deck's own installer, which asks the user before writing anything.
 pub fn open_path(path: &std::path::Path) -> bool {
-    let status = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(path).status()
-    } else if cfg!(windows) {
-        std::process::Command::new("cmd").args(["/C", "start", ""]).arg(path).status()
-    } else {
-        std::process::Command::new("xdg-open").arg(path).status()
-    };
-    status.map(|s| s.success()).unwrap_or(false)
+    opener(path.as_os_str()).status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// The OS's own opener for a URL or a file. On Windows that is cmd's `start`,
+/// and cmd reads `&`, `|`, `<` and `>` in a bare word as its own: `a&b` runs
+/// `b`. So the target goes inside double quotes, written raw, because std only
+/// quotes a word that has a space in it. Nothing with a double quote in it
+/// arrives here: a URL with one is refused, and Windows allows none in a name.
+fn opener(target: &std::ffi::OsStr) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut quoted = std::ffi::OsString::from("\"");
+        quoted.push(target);
+        quoted.push("\"");
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", ""]).raw_arg(quoted);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+        command.arg(target);
+        command
+    }
 }
 
 pub const PLUGIN_UUID: &str = "com.eastfra.llmmeter";
@@ -90,5 +101,20 @@ mod tests {
         assert_eq!(open_external("mailto:a@b.c")["reason"], "blocked_scheme");
         assert_eq!(open_external("not a url")["reason"], "bad_url");
         assert_eq!(open_external("https://example.com/a b")["reason"], "bad_url");
+    }
+
+    #[test]
+    fn cmd_never_sees_the_target_bare() {
+        let target = "https://example.com/?a=1&b=2";
+        let command = opener(std::ffi::OsStr::new(target));
+        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        if cfg!(windows) {
+            assert_eq!(command.get_program(), "cmd");
+            assert_eq!(args, ["/C", "start", "", "\"https://example.com/?a=1&b=2\""]);
+        } else {
+            assert_eq!(args, [target]);
+        }
+        // a quote in a URL would close the pair around it
+        assert_eq!(open_external("https://example.com/\"&calc")["reason"], "bad_url");
     }
 }
