@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "LLM Speedometer",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "identifier": "com.eastfra.llmspeedometer",
   "build": {
     "frontendDist": "../src/renderer"
@@ -43,7 +43,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDkwMDEzNzJBMzRBQTcwQjAKUldTd2NLbzBLamNCa002UHNaVUxweGNlZmo3NDZYd1dkUXJ2NUJERU43cGFuMDNaZ1ZtcmdJa0YK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU4Mzc5NEFENDJEQTE2NEEKUldSS0Z0cENyWlEzNk5vLy9LelgvS2wyKzluKzZsZkw4NHkyMWFHR1VYdmNIVXZPVzMyRHM2Z1cK",
       "endpoints": [
         "https://github.com/WestphalianFresco/llm-speedometer/releases/latest/download/latest.json"
       ]
