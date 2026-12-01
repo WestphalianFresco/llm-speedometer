@@ -1,15 +1,23 @@
 name: Release
 
-# A version tag (v0.5.0) becomes a draft release carrying the installers,
+# A version tag (v0.5.1) becomes a draft release carrying the installers,
 # their update signatures and latest.json, which the installed app updates
 # from (src-tauri/src/updater.rs). It goes public when the maintainer
 # publishes the draft, so nothing half-uploaded is ever offered to an
 # installed copy, and no push to main releases anything. Only the owner can
 # push tags, so nothing from a fork reaches this workflow: there is
 # deliberately no pull_request trigger here, and never a pull_request_target.
+#
+# Only GitHub's own actions run here, which is all the repository allows: the
+# build, the signing and the upload are the Tauri CLI and gh, so no third
+# party's code is near the signing key.
+#
+# Run by hand (workflow_dispatch) it is a rehearsal: everything is built and
+# signed, the bundles are listed, and nothing is uploaded.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,20 +27,44 @@ permissions:
   contents: read
 
 jobs:
+  # One job opens the draft, so three builds finishing together cannot open
+  # three. A draft already there (a re-run, or one opened by hand) is kept.
+  draft:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Open the draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "LLM Speedometer ${GITHUB_REF_NAME#v}" --generate-notes
+
   build:
+    needs: draft
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+            arch: aarch64
+            bundles: app,dmg
           - os: macos-latest
             target: x86_64-apple-darwin
+            arch: x64
+            bundles: app,dmg
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            arch: x64
+            bundles: nsis
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write # open the draft release and upload the bundles to it
+      contents: write # upload the bundles to the draft release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,7 +90,8 @@ jobs:
         shell: bash
         run: |
           version=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "tag $GITHUB_REF_NAME, but tauri.conf.json says $version" >&2
             exit 1
           fi
@@ -72,19 +105,86 @@ jobs:
       - name: Test
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      # Builds, signs each bundle with the updater key, uploads to a draft
-      # release under the tag (opening it if this job is first), and merges
-      # this platform's entry into the release's latest.json.
-      # Pinned like the actions above: this step holds the signing key.
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+      # The only step that holds the signing key. The CLI signs each update
+      # bundle as it writes it, and stops if the key or its password is wrong.
+      - name: Build and sign
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'LLM Speedometer __VERSION__'
-          releaseBody: 'See the notes above the assets.'
-          releaseDraft: true
-          prerelease: false
-          args: --target ${{ matrix.target }}
+        run: npx tauri build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      # Both Mac builds name their update bundle alike, and a space in a name
+      # becomes a dot on GitHub: each file gets one name that says its
+      # architecture and has no space, which latest.json then points at.
+      - name: Collect the bundles
+        shell: bash
+        run: |
+          out="src-tauri/target/${{ matrix.target }}/release/bundle"
+          name="LLM-Speedometer_${VERSION}_${{ matrix.arch }}"
+          mkdir dist
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cp "$out"/dmg/*.dmg "dist/$name.dmg"
+            cp "$out"/macos/*.app.tar.gz "dist/$name.app.tar.gz"
+            cp "$out"/macos/*.app.tar.gz.sig "dist/$name.app.tar.gz.sig"
+          else
+            cp "$out"/nsis/*-setup.exe "dist/$name-setup.exe"
+            cp "$out"/nsis/*-setup.exe.sig "dist/$name-setup.exe.sig"
+            cp build/*.streamDeckPlugin dist/
+          fi
+          ls -l dist
+          # a signature is one line of base64; an empty one means nothing was signed
+          for sig in dist/*.sig; do test -s "$sig"; done
+
+      - name: Upload to the draft release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" --clobber dist/*
+
+  # What the installed app asks for: per platform, where its update bundle is
+  # and the signature it must carry. Written last, from the signatures the
+  # builds uploaded, and it stops if any platform's is missing.
+  latest:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Write latest.json from the signatures
+        run: |
+          gh release download "$GITHUB_REF_NAME" --pattern '*.sig' --dir sigs
+          python3 - <<'EOF'
+          import datetime, json, os
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          bundles = {
+              "darwin-aarch64": f"LLM-Speedometer_{version}_aarch64.app.tar.gz",
+              "darwin-x86_64": f"LLM-Speedometer_{version}_x64.app.tar.gz",
+              "windows-x86_64": f"LLM-Speedometer_{version}_x64-setup.exe",
+          }
+          platforms = {}
+          for platform, name in bundles.items():
+              with open(f"sigs/{name}.sig") as f:
+                  signature = f.read().strip()
+              assert signature, f"{name}.sig is empty"
+              platforms[platform] = {
+                  "signature": signature,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+              }
+          latest = {
+              "version": version,
+              "notes": f"https://github.com/{repo}/releases/tag/{tag}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          with open("latest.json", "w") as f:
+              json.dump(latest, f, indent=2)
+          print(json.dumps({**latest, "platforms": {k: v["url"] for k, v in platforms.items()}}, indent=2))
+          EOF
+          gh release upload "$GITHUB_REF_NAME" --clobber latest.json
