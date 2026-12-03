@@ -7,13 +7,6 @@ use std::time::SystemTime;
 use crate::local::Last;
 use crate::paths::{claude_config, claude_sessions};
 
-const MODEL_NAMES: [(&str, &str); 13] = [
-    ("claude-fable-5-1", "Fable 5.1"), ("claude-fable-5", "Fable 5"), ("claude-mythos-5-1", "Mythos 5.1"), ("claude-mythos-5", "Mythos 5"),
-    ("claude-opus-5-5", "Opus 5.5"), ("claude-opus-5", "Opus 5"), ("claude-opus-4-8", "Opus 4.8"), ("claude-opus-4-7", "Opus 4.7"),
-    ("claude-opus-4-6", "Opus 4.6"), ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-sonnet-5", "Sonnet 5"), ("claude-sonnet-4-6", "Sonnet 4.6"),
-    ("claude-haiku-4-5", "Haiku 4.5"),
-];
-
 fn capitalised(word: &str) -> String {
     let mut c = word.chars();
     match c.next() {
@@ -22,12 +15,10 @@ fn capitalised(word: &str) -> String {
     }
 }
 
-/// `claude-opus-5-5` → `Opus 5.5`; an unknown `claude-foo-4-9` → `Foo 4.9`.
+/// `claude-opus-5-5` → `Opus 5.5`, read off the id itself: a model released
+/// after this build is named as correctly as the ones that came before it.
 pub fn pretty_model(id: &str) -> String {
     let base = id.split('[').next().unwrap_or(id);
-    if let Some((_, name)) = MODEL_NAMES.iter().find(|(k, _)| *k == base) {
-        return name.to_string();
-    }
     let rest = base.strip_prefix("claude-").unwrap_or(base);
     let mut parts = rest.split('-');
     let family = parts.next().unwrap_or(rest);
@@ -184,6 +175,11 @@ mod tests {
         assert_eq!(pretty_plan("default_claude_enterprise_plus"), "Enterprise Plus");
         assert_eq!(pretty_model("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(pretty_model("claude-opus-5-5[1m]"), "Opus 5.5");
+        // every model this machine's transcripts name, and the ones the gears offer
+        for (id, name) in [("claude-fable-5-2", "Fable 5.2"), ("claude-fable-5-1", "Fable 5.1"), ("claude-mythos-5-2", "Mythos 5.2"), ("claude-opus-5", "Opus 5"),
+                           ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5"), ("claude-opus-4-8", "Opus 4.8")] {
+            assert_eq!(pretty_model(id), name);
+        }
         assert_eq!(pretty_model("claude-haiku-4-5-20251001"), "Haiku 4.5");
         assert_eq!(pretty_model("claude-foo-4-9"), "Foo 4.9");
         assert_eq!(pretty_model("gpt-5"), "Gpt 5");
