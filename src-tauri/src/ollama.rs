@@ -57,7 +57,7 @@ pub struct Model {
 const SCAN_TTL: Duration = Duration::from_secs(60);
 /// The gate has room for about this many gears.
 /// ponytail: a machine with more models shows the first seven by name.
-const MAX_GEARS: usize = 7;
+pub const MAX_GEARS: usize = 7;
 
 fn scanned() -> &'static Mutex<(Option<Instant>, Vec<Model>)> {
     static CACHE: OnceLock<Mutex<(Option<Instant>, Vec<Model>)>> = OnceLock::new();
@@ -114,33 +114,47 @@ pub fn gears() -> Value {
 
 // ---------- capture: the relay ----------
 
-/// The token counts off one line of a reply, in either dialect Ollama speaks:
-/// its own (`"done":true` closes a reply and carries `eval_count`) or the
-/// OpenAI-compatible one (a `usage` block). A reply with no generation in it,
-/// such as the empty request that loads a model, yields nothing.
-pub fn parse_reply(line: &[u8], now: i64) -> Option<Event> {
+/// The token counts off one line of a reply, in each dialect Ollama speaks.
+/// Its own closes a reply with `"done":true` and carries `eval_count`; the
+/// three it borrows carry a `usage` block: OpenAI's chat completions
+/// (`prompt_tokens`), OpenAI's Responses (`input_tokens`, inside `response`
+/// when streamed) and Anthropic's Messages (`input_tokens` with the cached
+/// part apart). `input` is the whole prompt in all four. `model` is the
+/// connection's memory: an Anthropic stream names its model in its first
+/// event and counts in its last. A reply with no generation in it, such as
+/// the empty request that loads a model, yields nothing.
+pub fn parse_reply(line: &[u8], now: i64, model: &mut String) -> Option<Event> {
     let text = std::str::from_utf8(line).ok()?.trim();
     let text = text.strip_prefix("data:").map(str::trim).unwrap_or(text);
     if !text.starts_with('{') || !(text.contains("\"done\":true") || text.contains("\"usage\"")) {
         return None;
     }
     let v: Value = serde_json::from_str(text).ok()?;
-    let model = v["model"].as_str()?.to_string();
-    let (input, output, eval_ns) = if v["done"] == true {
-        (v["prompt_eval_count"].as_f64().unwrap_or(0.0), v["eval_count"].as_f64()?, v["eval_duration"].as_f64().unwrap_or(0.0))
+    let body = if v["response"].is_object() { &v["response"] } else { &v };
+    if let Some(named) = body["model"].as_str().or(v["message"]["model"].as_str()) {
+        *model = named.to_string();
+    }
+    // an Anthropic stream opens with a usage block that has nothing in it yet
+    if model.is_empty() || v["type"] == "message_start" {
+        return None;
+    }
+    let (input, output, eval_ms) = if v["done"] == true {
+        (v["prompt_eval_count"].as_f64().unwrap_or(0.0), v["eval_count"].as_f64()?, v["eval_duration"].as_f64().unwrap_or(0.0) / 1e6)
     } else {
-        (v["usage"]["prompt_tokens"].as_f64()?, v["usage"]["completion_tokens"].as_f64()?, 0.0)
+        let count = |key: &str| body["usage"][key].as_f64();
+        let input = count("prompt_tokens").or_else(|| Some(count("input_tokens")? + count("cache_read_input_tokens").unwrap_or(0.0) + count("cache_creation_input_tokens").unwrap_or(0.0)))?;
+        (input, count("completion_tokens").or(count("output_tokens"))?, v["timings"]["predicted_ms"].as_f64().unwrap_or(0.0))
     };
-    Some(Event { ts: now, model, input, output, eval_ms: eval_ns / 1e6 })
+    Some(Event { ts: now, model: model.clone(), input, output, eval_ms })
 }
 
 /// Feed reply bytes through a line buffer. A streamed reply ends each JSON
 /// object with a newline; one sent whole has none, so a pending line that
 /// already closes its brace is tried as well.
-fn scan(line: &mut Vec<u8>, bytes: &[u8], sink: &dyn Fn(Event)) {
+fn scan(line: &mut Vec<u8>, model: &mut String, bytes: &[u8], sink: &dyn Fn(Event)) {
     for &b in bytes {
         if b == b'\n' {
-            if let Some(e) = parse_reply(line, crate::now_ms()) {
+            if let Some(e) = parse_reply(line, crate::now_ms(), model) {
                 sink(e);
             }
             line.clear();
@@ -149,7 +163,7 @@ fn scan(line: &mut Vec<u8>, bytes: &[u8], sink: &dyn Fn(Event)) {
         }
     }
     if line.last() == Some(&b'}') {
-        if let Some(e) = parse_reply(line, crate::now_ms()) {
+        if let Some(e) = parse_reply(line, crate::now_ms(), model) {
             sink(e);
             line.clear();
         }
@@ -176,6 +190,7 @@ fn pump(mut client: TcpStream, upstream: SocketAddr, sink: &dyn Fn(Event)) {
     });
     let mut buf = [0u8; 16 * 1024];
     let mut line = Vec::new();
+    let mut model = String::new();
     loop {
         let n = match server.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -184,7 +199,7 @@ fn pump(mut client: TcpStream, upstream: SocketAddr, sink: &dyn Fn(Event)) {
         if client.write_all(&buf[..n]).is_err() {
             break;
         }
-        scan(&mut line, &buf[..n], sink);
+        scan(&mut line, &mut model, &buf[..n], sink);
     }
     let _ = client.shutdown(Shutdown::Both);
     let _ = server.shutdown(Shutdown::Both);
@@ -392,6 +407,7 @@ mod tests {
 
     #[test]
     fn a_reply_line_yields_its_counts_in_either_dialect() {
+        let parse_reply = |line: &[u8], now: i64| super::parse_reply(line, now, &mut String::new());
         let native = br#"{"model":"qwen3.6:35b","created_at":"2026-11-14T19:17:28Z","response":"","done":true,"done_reason":"stop","prompt_eval_count":21,"eval_count":926,"eval_duration":11589587417}"#;
         let e = parse_reply(native, NOW).unwrap();
         assert_eq!((e.model.as_str(), e.input, e.output, e.ts), ("qwen3.6:35b", 21.0, 926.0, NOW));
@@ -406,6 +422,35 @@ mod tests {
         assert!(parse_reply(b"HTTP/1.1 200 OK\r", NOW).is_none());
         // text that merely quotes the marker is escaped inside its string, so it is not one
         assert!(parse_reply(br#"{"model":"m","response":"say \"done\":true","done":false}"#, NOW).is_none());
+    }
+
+    /// The lines are Ollama 0.40's own, shortened: what Codex and Claude Code
+    /// receive when they are pointed at a local model.
+    #[test]
+    fn the_responses_and_messages_dialects_are_counted_too() {
+        let counts = |lines: &[&str]| {
+            let mut model = String::new();
+            lines.iter().filter_map(|l| parse_reply(l.as_bytes(), NOW, &mut model)).map(|e| (e.model, e.input, e.output, e.eval_ms)).collect::<Vec<_>>()
+        };
+        let one = |input: f64, output: f64, ms: f64| vec![("qwen3.6:35b".to_string(), input, output, ms)];
+        // OpenAI Responses: sent whole, then streamed, where the counts sit inside `response`
+        assert_eq!(counts(&[r#"{"id":"resp_1","model":"qwen3.6:35b","usage":{"input_tokens":12,"output_tokens":16,"total_tokens":28,"input_tokens_details":{"cached_tokens":9}}}"#]), one(12.0, 16.0, 0.0));
+        assert_eq!(counts(&[
+            r#"data: {"response":{"id":"resp_1","model":"qwen3.6:35b","usage":null},"type":"response.created"}"#,
+            r#"data: {"response":{"id":"resp_1","model":"qwen3.6:35b","usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":10},"output_tokens":16,"total_tokens":28}},"sequence_number":19,"type":"response.completed"}"#,
+        ]), one(12.0, 16.0, 0.0));
+        // Anthropic Messages: the cached part of the prompt is reported apart, and a stream
+        // names its model in its first event only
+        assert_eq!(counts(&[r#"{"id":"msg_1","type":"message","model":"qwen3.6:35b","usage":{"input_tokens":2,"cache_read_input_tokens":10,"output_tokens":16}}"#]), one(12.0, 16.0, 0.0));
+        assert_eq!(counts(&[
+            r#"data: {"type":"message_start","message":{"id":"msg_1","model":"qwen3.6:35b","content":[],"usage":{"input_tokens":2,"output_tokens":0}}}"#,
+            "event: message_delta",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"input_tokens":2,"cache_read_input_tokens":10,"output_tokens":16}}"#,
+        ]), one(12.0, 16.0, 0.0));
+        // a streamed chat completion says how long it spent generating
+        assert_eq!(counts(&[r#"data: {"model":"qwen3.6:35b","choices":[],"usage":{"prompt_tokens":14,"completion_tokens":8,"total_tokens":22},"timings":{"predicted_n":8,"predicted_ms":93}}"#]), one(14.0, 8.0, 93.0));
+        // counts with no model named anywhere on the connection belong to nobody
+        assert!(counts(&[r#"data: {"type":"message_delta","usage":{"input_tokens":2,"output_tokens":16}}"#]).is_empty());
     }
 
     #[test]
@@ -493,6 +538,54 @@ mod tests {
         let empty = OllamaStore::default().read(NOW, &[]);
         assert_eq!((empty["odometer"]["total"].as_f64(), empty["tokensPerMinute"].as_f64(), empty["tokensPerSecond"].is_null()), (Some(0.0), Some(0.0), true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One small request per dialect through a relay in front of this
+    /// machine's own Ollama, each record checked against the counts in the
+    /// reply itself; run with `-- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_relay_records_what_ollama_reports() {
+        rescan(true);
+        let Some(model) = models().first().map(|m| m.name.clone()) else { return println!("no Ollama models on this machine") };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        relay(listener, SocketAddr::from(([127, 0, 0, 1], UPSTREAM_PORT)), Arc::new(move |e: Event| seen2.lock().unwrap().push(e)));
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(300)).build();
+        let chat = json!([{ "role": "user", "content": "Say hi" }]);
+        // path, request, where the reply keeps its counts, the keys that add up to the prompt, the key for the output
+        let cases: [(&str, Value, &str, &[&str], &str); 8] = [
+            ("/api/generate", json!({ "model": model, "prompt": "Say hi", "stream": false, "think": false, "options": { "num_predict": 8 } }), "", &["prompt_eval_count"], "eval_count"),
+            ("/api/chat", json!({ "model": model, "messages": chat, "think": false, "options": { "num_predict": 8 } }), "", &["prompt_eval_count"], "eval_count"),
+            ("/v1/chat/completions", json!({ "model": model, "messages": chat, "max_tokens": 8 }), "/usage", &["prompt_tokens"], "completion_tokens"),
+            ("/v1/chat/completions", json!({ "model": model, "messages": chat, "max_tokens": 8, "stream": true, "stream_options": { "include_usage": true } }), "/usage", &["prompt_tokens"], "completion_tokens"),
+            ("/v1/responses", json!({ "model": model, "input": "Say hi", "max_output_tokens": 16 }), "/usage", &["input_tokens"], "output_tokens"),
+            ("/v1/responses", json!({ "model": model, "input": "Say hi", "max_output_tokens": 16, "stream": true }), "/response/usage", &["input_tokens"], "output_tokens"),
+            ("/v1/messages", json!({ "model": model, "messages": chat, "max_tokens": 16 }), "/usage", &["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"], "output_tokens"),
+            ("/v1/messages", json!({ "model": model, "messages": chat, "max_tokens": 16, "stream": true }), "/usage", &["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"], "output_tokens"),
+        ];
+        for (i, (path, body, at, fed, made)) in cases.into_iter().enumerate() {
+            let streamed = body["stream"] == true || path == "/api/chat";
+            let reply = agent.post(&format!("http://127.0.0.1:{port}{path}")).send_json(body).unwrap().into_string().unwrap();
+            // the reply's own last word on its counts
+            let last = reply.lines().rev().map(|l| l.trim().trim_start_matches("data:").trim()).filter(|l| l.contains("\"usage\"") || l.contains("\"done\":true"))
+                .find_map(|l| serde_json::from_str::<Value>(l).ok()).expect("a reply with counts in it");
+            let count = |key: &str| last.pointer(at).and_then(|c| c[key].as_f64()).unwrap_or(0.0);
+            let reported = (fed.iter().map(|k| count(k)).sum::<f64>(), count(made));
+            // the relay reads the bytes after it has passed them on
+            for _ in 0..40 {
+                if seen.lock().unwrap().len() > i { break }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let seen = seen.lock().unwrap();
+            let recorded = seen.get(i).map(|e| (e.input, e.output));
+            println!("{path:<21} {:<8} reported {reported:?}  recorded {recorded:?}", if streamed { "streamed" } else { "whole" });
+            assert_eq!(seen.len(), i + 1, "{path}: one record a reply");
+            assert_eq!(recorded, Some(reported), "{path}");
+            assert_eq!(seen[i].model, model);
+        }
     }
 
     /// Asks this machine's own Ollama; run with `-- --ignored --nocapture`.
