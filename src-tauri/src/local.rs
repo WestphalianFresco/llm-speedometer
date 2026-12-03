@@ -360,6 +360,28 @@ mod tests {
         assert!((spend_since(&events, NOW) - 0.01).abs() < 1e-12);
     }
 
+    /// Tallies this machine's own transcripts over the last seven whole UTC
+    /// days, by model, to hold against an outside count; run with
+    /// `-- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_claude_on_this_machine() {
+        let Some(projects) = crate::paths::claude_projects() else { return println!("no transcripts on this machine") };
+        let now = crate::now_ms();
+        let scan = Scanner::default().scan(&projects, now);
+        const DAY: i64 = 24 * 3600 * 1000;
+        let to = now - now % DAY;
+        let mut by_model: std::collections::BTreeMap<&str, (u64, u64, f64)> = Default::default();
+        for e in scan.events.iter().filter(|e| e.ts >= to - 7 * DAY && e.ts < to) {
+            let m = by_model.entry(&e.model).or_default();
+            *m = (m.0 + 1, m.1 + e.tokens, m.2 + e.cost);
+        }
+        println!("files={} turns={} odo={} model={:?}", scan.files, scan.turns, scan.total, scan.last.model.as_deref().map(crate::session::pretty_model));
+        for (model, (turns, tokens, cost)) in by_model {
+            println!("{model:<20} turns={turns:<6} tokens={tokens:<11} ${cost:.4}");
+        }
+    }
+
     #[test]
     fn old_events_are_not_kept() {
         let text = line("m1", "2026-10-01T00:00:00.000Z", 5, 0, 0, 5);

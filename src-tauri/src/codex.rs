@@ -6,6 +6,8 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use crate::local::parse_iso_ms;
 use crate::paths::{codex_auth, codex_home, codex_sessions};
@@ -23,6 +25,17 @@ pub struct Event {
     pub output: f64,
     pub cached_input: f64,
     pub cache_write: f64,
+    /// The model that ran this turn: a session can change model part-way.
+    pub model: String,
+}
+
+impl Event {
+    /// Fed plus produced, with cached reads left out: what the odometer counts
+    /// for every vendor. Codex's `input` includes the cached reads, and they
+    /// run to thirty times everything else.
+    fn tokens(&self) -> f64 {
+        (self.input - self.cached_input).max(0.0) + self.output
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,19 +51,17 @@ pub struct Parsed {
     pub events: Vec<Event>,
     pub meta: Option<Meta>,
     pub rate_limits: Option<Value>,
+    /// When the record carrying `rate_limits` was written.
+    pub limits_at: i64,
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// input, output, cached input, cache write: cumulative for the session
-    pub totals: (f64, f64, f64, f64),
 }
 
 /// `gpt-6.1-sol` → `GPT-6.1 Sol`: the version stays hyphenated to GPT the
 /// way OpenAI writes it.
 pub fn pretty_model(id: &str) -> String {
-    match id {
-        "gpt-5.6-sol" => return "GPT-5.6 Sol".into(),
-        "gpt-5.3-codex" => return "GPT-5.3-Codex".into(),
-        _ => {}
+    if id == "gpt-5.3-codex" {
+        return "GPT-5.3-Codex".into();
     }
     let cap = |p: &str| { let mut c = p.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() };
     let mut parts = id.split('-');
@@ -62,6 +73,38 @@ pub fn pretty_model(id: &str) -> String {
         return out.join(" ");
     }
     std::iter::once(head).chain(rest).map(cap).collect::<Vec<_>>().join(" ")
+}
+
+/// The models Codex's own picker offers, best first, from the list it keeps
+/// in `models_cache.json`.
+pub fn parse_models(cache: &Value) -> Vec<(String, String)> {
+    let mut listed: Vec<(i64, String, String)> = cache["models"].as_array().into_iter().flatten()
+        .filter(|m| m["visibility"] == "list")
+        .filter_map(|m| Some((m["priority"].as_i64().unwrap_or(i64::MAX), m["slug"].as_str()?.to_string(), m["description"].as_str().unwrap_or("").trim_end_matches('.').to_string())))
+        .collect();
+    listed.sort_by_key(|m| m.0);
+    listed.into_iter().map(|(_, slug, about)| (slug, about)).collect()
+}
+
+/// The shifter's gears for Codex on this machine: one per model it lists,
+/// named the way the header names the model in use so the lever can follow.
+/// Empty when Codex has not fetched a list. The file runs to half a megabyte
+/// and the payload is built every tick, so it is parsed only when it changes.
+/// ponytail: the gate holds seven; a longer list shows Codex's first seven.
+pub fn gears() -> Value {
+    static CACHE: OnceLock<Mutex<(Option<SystemTime>, Vec<(String, String)>)>> = OnceLock::new();
+    let Some(path) = codex_home().map(|h| h.join("models_cache.json")) else { return json!([]) };
+    let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    let Ok(mut cache) = CACHE.get_or_init(|| Mutex::new((None, Vec::new()))).lock() else { return json!([]) };
+    if cache.0 != mtime {
+        let raw = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+        *cache = (mtime, parse_models(&raw));
+    }
+    gears_from(&cache.1)
+}
+
+pub fn gears_from(models: &[(String, String)]) -> Value {
+    models.iter().take(crate::ollama::MAX_GEARS).enumerate().map(|(i, (slug, about))| json!({ "gear": i + 1, "label": pretty_model(slug), "detail": about })).collect()
 }
 
 pub fn pretty_plan(plan: Option<&str>) -> Option<String> {
@@ -99,6 +142,7 @@ pub fn rollout_files(root: &Path) -> Vec<PathBuf> {
 /// cheaper than tracking offsets across interleaved record types.
 pub fn parse_rollout(text: &str) -> Parsed {
     let mut out = Parsed::default();
+    let mut last_total: Option<Value> = None;
     let n = |v: Option<&Value>| v.and_then(|v| v.as_f64()).unwrap_or(0.0);
     for line in text.lines() {
         if line.is_empty() || !line.contains("\"type\"") {
@@ -129,25 +173,32 @@ pub fn parse_rollout(text: &str) -> Parsed {
             _ => {}
         }
         // token_count events carry the running total and the delta for the
-        // turn that just finished; the delta is what a rate needs.
+        // turn that just finished. The deltas are what is counted, never the
+        // total: a resumed session opens on its parent's total, which the
+        // parent's own rollout has already counted. And Codex writes the same
+        // token_count again when nothing ran in between, so only a total
+        // that moved is a new turn.
+        let stamp = record.get("timestamp").and_then(|v| v.as_str()).and_then(parse_iso_ms);
         if let Some(info) = payload.get("info") {
-            if let Some(last) = info.get("last_token_usage") {
-                if let Some(ts) = record.get("timestamp").and_then(|v| v.as_str()).and_then(parse_iso_ms) {
-                    out.events.push(Event {
-                        ts,
-                        input: n(last.get("input_tokens")),
-                        output: n(last.get("output_tokens")),
-                        cached_input: n(last.get("cached_input_tokens")),
-                        cache_write: n(last.get("cache_write_input_tokens")),
-                    });
-                }
+            let total = info.get("total_token_usage");
+            let repeat = total.is_some() && total == last_total.as_ref();
+            if let (Some(last), Some(ts), false) = (info.get("last_token_usage"), stamp, repeat) {
+                out.events.push(Event {
+                    ts,
+                    input: n(last.get("input_tokens")),
+                    output: n(last.get("output_tokens")),
+                    cached_input: n(last.get("cached_input_tokens")),
+                    cache_write: n(last.get("cache_write_input_tokens")),
+                    model: out.model.clone().unwrap_or_default(),
+                });
             }
-            if let Some(t) = info.get("total_token_usage") {
-                out.totals = (n(t.get("input_tokens")), n(t.get("output_tokens")), n(t.get("cached_input_tokens")), n(t.get("cache_write_input_tokens")));
+            if let Some(t) = total {
+                last_total = Some(t.clone());
             }
         }
         if let Some(rl) = payload.get("rate_limits").filter(|v| v.is_object()) {
             out.rate_limits = Some(rl.clone());
+            out.limits_at = stamp.unwrap_or(0);
         }
     }
     out
@@ -214,23 +265,21 @@ impl CodexStore {
         output / (RATE_WINDOW_MS as f64 / 60_000.0)
     }
 
-    /// Tokens, turns and dollars inside a window. Each rollout's model prices
-    /// its own turns: a session on a mini model is not costed at the flagship
-    /// rate. Coverage is bounded by how far back the rollouts go, since Codex
-    /// keeps them indefinitely.
+    /// Tokens, turns and dollars inside a window. Each turn is priced at the
+    /// model that ran it: a stretch on a mini model is not costed at the
+    /// flagship rate. Coverage is bounded by how far back the rollouts go,
+    /// since Codex keeps them indefinitely.
     pub fn window_tally(&self, from: i64, to: i64) -> Tally {
         let mut t = Tally::default();
         let mut oldest: Option<i64> = None;
         for r in &self.rollouts {
-            let model = r.parsed.model.as_deref().unwrap_or("");
             for e in &r.parsed.events {
                 oldest = Some(oldest.map_or(e.ts, |o| o.min(e.ts)));
                 if e.ts < from || e.ts > to {
                     continue;
                 }
-                // the odometer's definition: fed plus produced, cached reads out
-                t.tokens += e.input + e.cache_write + e.output;
-                t.cost += cost_of_tokens(e.input, e.output, e.cached_input, e.cache_write, model, "openai");
+                t.tokens += e.tokens();
+                t.cost += cost_of_tokens(e.input, e.output, e.cached_input, e.cache_write, &e.model, "openai");
                 t.turns += 1;
             }
         }
@@ -261,7 +310,7 @@ impl CodexStore {
     }
 
     pub fn odometer(&self) -> Value {
-        let sum = |p: &Parsed| p.totals.0 + p.totals.3 + p.totals.1;
+        let sum = |p: &Parsed| p.events.iter().map(Event::tokens).sum::<f64>() + 0.0;
         let total: f64 = self.rollouts.iter().map(|r| sum(&r.parsed)).sum::<f64>() + 0.0;
         let turns: usize = self.rollouts.iter().map(|r| r.parsed.events.len()).sum();
         let newest = self.newest();
@@ -293,7 +342,11 @@ impl CodexStore {
     /// The payload's vendor half: windows, budgets, cost, session, odometer.
     pub fn read(&self, now: i64) -> Value {
         let parsed = self.newest().map(|r| &r.parsed);
-        let limits = parsed.and_then(|p| p.rate_limits.as_ref());
+        // the freshest reading any session wrote: one that has only just
+        // opened has none of its own yet
+        let read = self.rollouts.iter().map(|r| &r.parsed).filter(|p| p.rate_limits.is_some()).max_by_key(|p| p.limits_at);
+        let limits = read.and_then(|p| p.rate_limits.as_ref());
+        let read_at = read.map(|p| p.limits_at);
         let primary = limits.and_then(|l| l.get("primary")).filter(|v| v.is_object());
         let secondary = limits.and_then(|l| l.get("secondary")).filter(|v| v.is_object());
         let minutes = |w: Option<&Value>| w.and_then(|w| w.get("window_minutes")).and_then(|v| v.as_f64());
@@ -302,12 +355,21 @@ impl CodexStore {
         let short = secondary.or(primary.filter(|p| minutes(Some(p)).unwrap_or(0.0) < 1440.0));
         let window_from = |w: Option<&Value>, label: &str| match w {
             None => json!({ "percent": null, "source": "unsupported", "confidence": "unknown", "resetsAt": null, "anchorAt": null, "label": label }),
-            Some(w) => json!({
-                "percent": w.get("used_percent").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 100.0),
-                "source": "official", "confidence": "exact", "anchorAt": now,
-                "resetsAt": w.get("resets_at").and_then(|v| v.as_f64()).map(|s| (s * 1000.0) as i64),
-                "label": label,
-            }),
+            Some(w) => {
+                let resets_at = w.get("resets_at").and_then(|v| v.as_f64()).map(|s| (s * 1000.0) as i64);
+                if resets_at.is_some_and(|r| r <= now) {
+                    // The window this reading describes has reset. Any use on
+                    // this machine since would have written a newer reading,
+                    // so the window in force stands at nothing used: an
+                    // estimate, because the account may be used elsewhere.
+                    json!({ "percent": 0.0, "source": "local", "confidence": "estimated", "anchorAt": read_at, "resetsAt": null, "label": label })
+                } else {
+                    json!({
+                        "percent": w.get("used_percent").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 100.0),
+                        "source": "official", "confidence": "exact", "anchorAt": read_at, "resetsAt": resets_at, "label": label,
+                    })
+                }
+            }
         };
         let five = window_from(short, "5-hour");
         let seven = window_from(weekly, "This week");
@@ -400,8 +462,8 @@ mod tests {
     fn a_rollout_yields_its_turns_totals_meta_and_limits() {
         let p = parse_rollout(&rollout(&[("2026-11-05T12:01:00.000Z", 1000.0, 50.0, 400.0), ("2026-11-05T12:05:00.000Z", 2000.0, 100.0, 1500.0)], Some(LIMITS)));
         assert_eq!(p.events.len(), 2);
-        assert_eq!(p.events[1], Event { ts: parse_iso_ms("2026-11-05T12:05:00.000Z").unwrap(), input: 2000.0, output: 100.0, cached_input: 1500.0, cache_write: 0.0 });
-        assert_eq!(p.totals, (3000.0, 150.0, 1900.0, 0.0));
+        assert_eq!(p.events[1], Event { ts: parse_iso_ms("2026-11-05T12:05:00.000Z").unwrap(), input: 2000.0, output: 100.0, cached_input: 1500.0, cache_write: 0.0, model: "gpt-5.3-codex".into() });
+        assert_eq!(p.limits_at, parse_iso_ms("2026-11-05T12:05:00.000Z").unwrap());
         assert_eq!(p.model.as_deref(), Some("gpt-5.3-codex"));
         assert_eq!(p.effort.as_deref(), Some("high"));
         let meta = p.meta.unwrap();
@@ -422,8 +484,11 @@ mod tests {
         let r = s.read(NOW);
         assert_eq!(r["sevenDay"]["percent"], 57.0);
         assert_eq!(r["sevenDay"]["resetsAt"], 1794300000000i64);
+        // stamped when Codex wrote it, not when it was read
+        assert_eq!(r["sevenDay"]["anchorAt"], parse_iso_ms("2026-11-05T12:01:00.000Z").unwrap());
         assert_eq!(r["fiveHour"]["source"], "unsupported");
-        assert_eq!(r["odometer"]["total"], 1050.0);
+        // 1000 in, of which 400 were cached reads, and 50 out
+        assert_eq!(r["odometer"]["total"], 650.0);
         assert_eq!(r["odometer"]["tripSessionId"], "abc-123");
         assert_eq!(r["session"]["model"], "GPT-5.3-Codex");
         assert_eq!(r["session"]["plan"], "Plus");
@@ -438,6 +503,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_turn_is_counted_once_at_its_own_model_and_a_resumed_session_adds_only_its_own() {
+        let count = |ts: &str, last: (u64, u64, u64), total: (u64, u64, u64)| format!(
+            r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{},"cached_input_tokens":{},"output_tokens":{}}},"last_token_usage":{{"input_tokens":{},"cached_input_tokens":{},"output_tokens":{}}}}}}}}}"#,
+            total.0, total.1, total.2, last.0, last.1, last.2);
+        let model = |id: &str| format!(r#"{{"timestamp":"2026-11-05T12:00:00.000Z","type":"turn_context","payload":{{"model":"{id}"}}}}"#);
+        // resumed: the first total already holds the parent's 9000 in and 500 out
+        let text = [
+            model("gpt-6-astra"),
+            count("2026-11-05T12:01:00.000Z", (1000, 400, 50), (10_000, 400, 550)),
+            count("2026-11-05T12:01:05.000Z", (1000, 400, 50), (10_000, 400, 550)), // written again: the total has not moved
+            model("gpt-6-luna"),
+            count("2026-11-05T12:02:00.000Z", (2000, 1500, 100), (12_000, 1900, 650)),
+        ].join("\n");
+        let p = parse_rollout(&text);
+        assert_eq!(p.events.iter().map(|e| (e.model.as_str(), e.input)).collect::<Vec<_>>(), vec![("gpt-6-astra", 1000.0), ("gpt-6-luna", 2000.0)]);
+        let s = CodexStore { rollouts: vec![Rollout { file: PathBuf::from("rollout-x.jsonl"), mtime_ms: NOW, parsed: p }], ..Default::default() };
+        // (1000 - 400 + 50) + (2000 - 1500 + 100): neither the parent's total nor the cached reads
+        assert_eq!(s.odometer()["total"], 1250.0);
+        let astra = ((600.0 + 400.0 * 0.1) * 10.0 + 50.0 * 50.0) / 1e6;
+        let luna = ((500.0 + 1500.0 * 0.1) * 0.1 + 100.0 * 0.5) / 1e6;
+        let week = s.window_tally(0, NOW);
+        assert_eq!((week.tokens, week.turns), (1250.0, 2));
+        assert!((week.cost - (astra + luna)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_weekly_reading_past_its_reset_is_not_shown_as_current() {
+        let limits = |percent: f64, resets_at: i64| json!({ "primary": { "used_percent": percent, "window_minutes": 10080, "resets_at": resets_at }, "secondary": null, "plan_type": "plus" });
+        let at = |limits_at: i64, mtime_ms: i64, rl: Option<Value>| Rollout { file: PathBuf::from("rollout-x.jsonl"), mtime_ms, parsed: Parsed { rate_limits: rl, limits_at, ..Default::default() } };
+        // read an hour ago, reset a minute ago: the new window has seen no use from here
+        let stale = CodexStore { rollouts: vec![at(NOW - 3_600_000, NOW - 3_600_000, Some(limits(57.0, NOW / 1000 - 60)))], ..Default::default() };
+        let week = &stale.read(NOW)["sevenDay"];
+        assert_eq!((week["percent"].as_f64(), week["source"].as_str(), week["confidence"].as_str()), (Some(0.0), Some("local"), Some("estimated")));
+        assert!(week["resetsAt"].is_null());
+        // a session that has just opened has no reading: the last one written still stands
+        let live = CodexStore { rollouts: vec![at(NOW - 60_000, NOW - 60_000, Some(limits(57.0, NOW / 1000 + 3600))), at(0, NOW, None)], ..Default::default() };
+        let week = &live.read(NOW)["sevenDay"];
+        assert_eq!((week["percent"].as_f64(), week["source"].as_str(), week["anchorAt"].as_i64()), (Some(57.0), Some("official"), Some(NOW - 60_000)));
+    }
+
+    #[test]
+    fn the_gears_are_the_models_codex_lists_named_as_the_header_names_them() {
+        let cache = json!({ "models": [
+            { "slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "visibility": "list", "priority": 2, "description": "Frontier intelligence for the most demanding work." },
+            { "slug": "codex-auto-review", "visibility": "hide", "priority": 0 },
+            { "slug": "gpt-6.1-sol", "display_name": "GPT-6.1-Sol", "visibility": "list", "priority": 1, "description": "Latest workhorse model." },
+            { "visibility": "list", "priority": 3 } ] });
+        let gears = gears_from(&parse_models(&cache));
+        assert_eq!(gears, json!([ { "gear": 1, "label": "GPT-6.1 Sol", "detail": "Latest workhorse model" }, { "gear": 2, "label": "GPT-6 Astra", "detail": "Frontier intelligence for the most demanding work" } ]));
+        // the label is the header's name for that model, which is what the lever matches on
+        assert_eq!(gears[1]["label"], pretty_model("gpt-6-astra"));
+        assert!(parse_models(&Value::Null).is_empty());
+        let many: Vec<(String, String)> = (0..12).map(|i| (format!("gpt-{i}"), String::new())).collect();
+        assert_eq!(gears_from(&many).as_array().unwrap().len(), crate::ollama::MAX_GEARS);
+    }
+
     /// Reads this machine's own rollouts; run with `-- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -449,11 +571,16 @@ mod tests {
             r["odometer"]["files"], r["odometer"]["total"], r["sevenDay"]["percent"], r["sevenDay"]["source"], r["sevenDay"]["resetsAt"],
             r["tokensPerMinute"].as_f64().unwrap_or(0.0), r["session"]["model"], r["session"]["plan"], r["liveSessions"].as_array().map(|l| l.len()).unwrap_or(0));
         println!("detect={}", detect());
+        println!("week={} cost7d={} lifetime=${:.2} turns={}", r["sevenDay"], r["cost"]["sevenDay"], r["cost"]["lifetime"].as_f64().unwrap_or(0.0), r["odometer"]["turns"]);
+        println!("gears={}", gears());
     }
 
     #[test]
     fn model_and_plan_names() {
         assert_eq!(pretty_model("gpt-6.1-sol"), "GPT-6.1 Sol");
+        for (id, name) in [("gpt-6.2-astra", "GPT-6.2 Astra"), ("gpt-6-astra", "GPT-6 Astra"), ("gpt-6.1-terra", "GPT-6.1 Terra"), ("gpt-6-luna", "GPT-6 Luna"), ("gpt-5.6-sol", "GPT-5.6 Sol"), ("gpt-5.4", "GPT-5.4")] {
+            assert_eq!(pretty_model(id), name);
+        }
         assert_eq!(pretty_model("gpt-5.3-codex"), "GPT-5.3-Codex");
         assert_eq!(pretty_model("o3-mini"), "O3 Mini");
         assert_eq!(pretty_plan(Some("plus")).as_deref(), Some("Plus"));
