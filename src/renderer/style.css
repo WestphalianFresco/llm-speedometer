@@ -334,15 +334,6 @@ html, body {
   white-space: nowrap;
 }
 
-.brand-by {
-  font-size: var(--fs-xs);
-  font-weight: var(--fw-regular);
-  color: var(--faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .acct {
   display: block;
   margin-top: 4px;

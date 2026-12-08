@@ -1,6 +1,6 @@
 {
   "name": "llm-speedometer",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "description": "A desktop gauge cluster for LLM coding CLIs",
   "author": "WestphalianFresco",
