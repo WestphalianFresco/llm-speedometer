@@ -1,6 +1,6 @@
 [package]
 name = "llm-speedometer"
-version = "0.5.1"
+version = "0.5.2"
 description = "A desktop gauge cluster for LLM coding CLIs"
 authors = ["WestphalianFresco"]
 license = "MIT"
