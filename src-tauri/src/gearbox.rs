@@ -8,16 +8,17 @@ use std::sync::OnceLock;
 use crate::paths::claude_settings;
 
 pub const MODEL_OPTIONS: [(&str, &str); 4] =
-    [("fable", "Fable 5.1"), ("opus", "Opus 5.5"), ("sonnet", "Sonnet 5.5"), ("haiku", "Haiku 4.5")];
+    [("fable", "Fable 5.2"), ("opus", "Opus 5.5"), ("sonnet", "Sonnet 5.5"), ("haiku", "Haiku 5.5")];
 
 pub fn model_options() -> Value {
     MODEL_OPTIONS.iter().map(|(v, l)| json!({ "value": v, "label": l })).collect()
 }
 
 /// `opus[1m]` and friends: the suffix picks a context window, not a model.
+/// A pinned full id (`claude-opus-5-5`) is named the way the header names it.
 pub fn label_for(value: &str) -> String {
     let base = value.split('[').next().unwrap_or(value);
-    MODEL_OPTIONS.iter().find(|(v, _)| *v == value || *v == base).map(|(_, l)| l.to_string()).unwrap_or_else(|| value.to_string())
+    MODEL_OPTIONS.iter().find(|(v, _)| *v == value || *v == base).map(|(_, l)| l.to_string()).unwrap_or_else(|| crate::session::pretty_model(value))
 }
 
 pub fn model_family(value: &str) -> Option<String> {
@@ -31,16 +32,17 @@ pub fn providers() -> &'static Value {
         { "id": "anthropic", "emoji": "✴️", "name": "Anthropic", "product": "Claude Code", "accent": "#D97757", "configurable": true,
           "note": "Engaging a gear writes settings.json. Claude Code reads it when a session starts, so a running window keeps its current model.",
           "gears": [
-            { "gear": 1, "label": "Fable 5.1", "detail": "most capable", "apply": "fable" },
+            { "gear": 1, "label": "Fable 5.2", "detail": "most capable", "apply": "fable" },
             { "gear": 2, "label": "Opus 5.5", "detail": "flagship", "apply": "opus" },
             { "gear": 3, "label": "Sonnet 5.5", "detail": "balanced", "apply": "sonnet" },
-            { "gear": 4, "label": "Haiku 4.5", "detail": "fast", "apply": "haiku" } ] },
+            { "gear": 4, "label": "Haiku 5.5", "detail": "fast", "apply": "haiku" } ] },
         { "id": "openai", "emoji": "🌀", "name": "OpenAI", "product": "Codex CLI", "accent": "#10A37F", "configurable": false,
           "note": "Codex keeps its model in config.toml. This dashboard does not edit TOML, so a gear here records your choice without changing Codex.",
+          // replaced by the list Codex itself keeps on this machine, when it has one: see `all_makes`
           "gears": [
-            { "gear": 1, "label": "GPT-6 Astra", "detail": "flagship" }, { "gear": 2, "label": "GPT-6.1 Sol", "detail": "near-flagship, cheaper" },
-            { "gear": 3, "label": "GPT-5.6 Sol", "detail": "previous" }, { "gear": 4, "label": "GPT-5.3-Codex", "detail": "coding" },
-            { "gear": 5, "label": "GPT-6 Luna", "detail": "fast" } ] },
+            { "gear": 1, "label": "GPT-6.2 Astra", "detail": "frontier" }, { "gear": 2, "label": "GPT-6.2 Sol", "detail": "workhorse" },
+            { "gear": 3, "label": "GPT-6.1 Terra", "detail": "balanced" }, { "gear": 4, "label": "GPT-6 Luna", "detail": "fast" },
+            { "gear": 5, "label": "GPT-6 Astra", "detail": "previous frontier" } ] },
         { "id": "ollama", "emoji": "🦙", "name": "Ollama", "product": "Local models", "accent": "#7C6F64", "configurable": false,
           "note": "One gear per model found on this machine. Ollama runs whichever model a request names, so the lever follows the model in use rather than setting it.",
           // filled in from what Ollama has installed: see `all_makes`
@@ -48,17 +50,18 @@ pub fn providers() -> &'static Value {
         { "id": "google", "emoji": "✨", "name": "Google", "product": "Gemini CLI", "accent": "#4285F4", "configurable": false,
           "note": "No reader is implemented for Gemini CLI yet, so this gate records a choice only.",
           "gears": [
-            { "gear": 1, "label": "Gemini 3.1 Pro", "detail": "flagship, preview" }, { "gear": 2, "label": "Gemini 3.8 Flash", "detail": "fast" },
-            { "gear": 3, "label": "Gemini 3.5 Flash-Lite", "detail": "lightest" }, { "gear": 4, "label": "Gemini 2.5 Pro", "detail": "previous" } ] },
+            { "gear": 1, "label": "Gemini 4 Carbon", "detail": "strongest reasoning" }, { "gear": 2, "label": "Gemini 4 Neon", "detail": "frontier, faster" },
+            { "gear": 3, "label": "Gemini 4 Hydrogen", "detail": "everyday" }, { "gear": 4, "label": "Gemini 3.8 Flash", "detail": "previous Flash" },
+            { "gear": 5, "label": "Gemini 3.5 Flash-Lite", "detail": "lightest" } ] },
         { "id": "xai", "emoji": "✖️", "name": "xAI", "product": "Grok", "accent": "#8E8E93", "configurable": false,
           "note": "Display only — no local CLI is read for xAI.",
           "gears": [ { "gear": 1, "label": "Grok 4.7", "detail": "flagship" }, { "gear": 2, "label": "Grok 4.6", "detail": "previous" }, { "gear": 3, "label": "Grok 4.3", "detail": "lighter" } ] },
         { "id": "meta", "emoji": "♾️", "name": "Meta", "product": "Muse", "accent": "#0866FF", "configurable": false,
           "note": "Display only — no local CLI is read for Meta.",
-          "gears": [ { "gear": 1, "label": "Muse Spark 1.3", "detail": "flagship" }, { "gear": 2, "label": "Muse Glimmer 30B", "detail": "open weights, local" }, { "gear": 3, "label": "Llama 4 Maverick", "detail": "previous, open" } ] },
+          "gears": [ { "gear": 1, "label": "Muse Wonder", "detail": "most capable, preview" }, { "gear": 2, "label": "Muse Spark 1.3", "detail": "recommended" }, { "gear": 3, "label": "Muse Ember", "detail": "low cost" }, { "gear": 4, "label": "Muse Glimmer", "detail": "open weights, local" } ] },
         { "id": "mistral", "emoji": "🌬️", "name": "Mistral", "product": "Le Chat", "accent": "#FA520F", "configurable": false,
           "note": "Display only — no local CLI is read for Mistral.",
-          "gears": [ { "gear": 1, "label": "Mistral Medium 3.5", "detail": "flagship" }, { "gear": 2, "label": "Mistral Large 3", "detail": "largest, open" }, { "gear": 3, "label": "Mistral Small 4", "detail": "fast" }, { "gear": 4, "label": "Codestral", "detail": "code" } ] },
+          "gears": [ { "gear": 1, "label": "Mistral Large 4", "detail": "largest" }, { "gear": 2, "label": "Mistral Small 4", "detail": "fast" }, { "gear": 3, "label": "Ministral 3", "detail": "edge" }, { "gear": 4, "label": "Mistral Medium 3.5", "detail": "previous" } ] },
         { "id": "deepseek", "emoji": "🐋", "name": "DeepSeek", "product": "DeepSeek", "accent": "#4D6BFE", "configurable": false,
           "note": "Display only — no local CLI is read for DeepSeek.",
           "gears": [ { "gear": 1, "label": "DeepSeek-V4-Pro", "detail": "flagship" }, { "gear": 2, "label": "DeepSeek-V4.1-Flash", "detail": "fast" } ] },
@@ -68,11 +71,19 @@ pub fn providers() -> &'static Value {
     ]))
 }
 
-/// Every make, with Ollama's gears being the models it has installed.
+/// Every make, with the gears this machine can vouch for: Ollama's are the
+/// models it has installed, and Codex's the models its own picker lists.
 pub fn all_makes() -> Value {
     let mut list = providers().clone();
-    if let Some(local) = list.as_array_mut().and_then(|l| l.iter_mut().find(|p| p["id"] == "ollama")) {
-        local["gears"] = crate::ollama::gears();
+    let codex = crate::codex::gears();
+    for make in list.as_array_mut().into_iter().flatten() {
+        if make["id"] == "ollama" {
+            make["gears"] = crate::ollama::gears();
+        }
+        // a Codex that has not fetched its list yet keeps the plate's own gears
+        if make["id"] == "openai" && codex.as_array().is_some_and(|g| !g.is_empty()) {
+            make["gears"] = codex.clone();
+        }
     }
     list
 }
@@ -201,7 +212,12 @@ mod tests {
     fn labels_and_families() {
         assert_eq!(label_for("opus"), "Opus 5.5");
         assert_eq!(label_for("opus[1m]"), "Opus 5.5");
-        assert_eq!(label_for("claude-mystery"), "claude-mystery");
+        assert_eq!(label_for("fable"), "Fable 5.2");
+        assert_eq!(label_for("haiku"), "Haiku 5.5");
+        // a pinned full id reads as its gear does, so the lever follows it
+        assert_eq!(label_for("claude-fable-5-2"), "Fable 5.2");
+        assert_eq!(label_for("claude-opus-5-5[1m]"), "Opus 5.5");
+        assert_eq!(label_for("claude-mystery"), "Mystery");
         assert_eq!(model_family("claude-opus-5-5[1m]").as_deref(), Some("opus"));
         assert_eq!(model_family("[1m]"), None);
         assert!(find_gear("anthropic", 2).unwrap().apply.as_deref() == Some("opus"));
@@ -215,7 +231,7 @@ mod tests {
         let found = catalog(&["ollama".to_string(), "anthropic".to_string()]);
         assert_eq!(ids(&found), vec!["anthropic", "ollama"], "the plate's own order is kept");
         assert_eq!(ids(&catalog(&[])).len(), providers().as_array().unwrap().len(), "nothing found shows everything");
-        let prev = json!({ "providerId": "anthropic", "gear": 4, "label": "Haiku 4.5" });
+        let prev = json!({ "providerId": "anthropic", "gear": 4, "label": "Haiku 5.5" });
         let g = gear_for(&found, "anthropic", "Sonnet 5.5", &prev).unwrap();
         assert_eq!((g["gear"].as_i64(), g["providerId"].as_str(), g["previous"]["gear"].as_i64()), (Some(3), Some("anthropic"), Some(4)));
         assert!(gear_for(&found, "anthropic", "a model with no gear", &prev).is_none());
@@ -229,6 +245,8 @@ mod tests {
                 if let Some(apply) = g.get("apply").and_then(|v| v.as_str()) {
                     assert!(p["configurable"] == true, "{} is not configurable", p["id"]);
                     assert!(MODEL_OPTIONS.iter().any(|(v, _)| *v == apply), "{apply} would be refused");
+                    // one name per model: the gear, the chip and the settings list agree
+                    assert_eq!(g["label"], label_for(apply));
                 }
             }
         }
@@ -237,17 +255,18 @@ mod tests {
     #[test]
     fn a_gear_on_a_display_only_make_is_recorded_and_reverse_goes_back() {
         let mut gb = crate::ui::default_gearbox();
-        let r = engage(&mut gb, "openai", &json!(2));
-        assert_eq!((r["ok"].as_bool(), r["applied"].as_bool(), r["label"].as_str()), (Some(true), Some(false), Some("GPT-6.1 Sol")));
+        // Google's plate: OpenAI's gears are whatever Codex lists on the machine running this
+        let r = engage(&mut gb, "google", &json!(2));
+        assert_eq!((r["ok"].as_bool(), r["applied"].as_bool(), r["label"].as_str()), (Some(true), Some(false), Some("Gemini 4 Neon")));
         assert_eq!(gb["gear"], 2);
         assert!(gb["previous"].is_null(), "nothing was engaged before");
-        engage(&mut gb, "openai", &json!(5));
+        engage(&mut gb, "google", &json!(5));
         assert_eq!(gb["previous"]["gear"], 2);
         let r = engage(&mut gb, "whatever", &json!("R"));
         assert_eq!((r["ok"].as_bool(), gb["gear"].as_i64()), (Some(true), Some(2)));
-        assert_eq!(engage(&mut gb, "openai", &json!(42))["reason"], "unknown_gear");
+        assert_eq!(engage(&mut gb, "google", &json!(42))["reason"], "unknown_gear");
         let mut fresh = crate::ui::default_gearbox();
-        assert_eq!(engage(&mut fresh, "openai", &json!("R"))["reason"], "nothing_to_reverse_to");
+        assert_eq!(engage(&mut fresh, "google", &json!("R"))["reason"], "nothing_to_reverse_to");
     }
 
     #[test]
